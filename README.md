@@ -25,11 +25,15 @@ Fuer Zugriff aus dem lokalen Netzwerk den Host explizit setzen:
 
 - Bilder, Videos und PDFs hochladen
 - PDFs werden beim Upload automatisch in Bildseiten umgewandelt
-- Reihenfolge per Drag & Drop aendern
-- Sichtbarkeit ein-/ausschalten
-- Rotation, Position, Anzeigeart und Skalierung pro Bild/Video setzen
-- Hintergrund, Bilddauer, Uebergaenge und Synchronmodus verwalten
-- Speicherung in `data/uploads` und `data/state`
+- Mehrere Listen vorbereiten und per Klick auf alle Displays schalten
+- Einzelne Displays fest an eine Liste binden: `/display?playlist=<id>` (Link steht im Admin bei der Liste)
+- Mediathek: jede Datei kann in mehreren Listen verwendet werden
+- Reihenfolge per Drag & Drop, Hoch/Runter-Buttons oder direkte Positionseingabe aendern
+- Sichtbarkeit pro Liste ein-/ausschalten
+- Rotation, Position, Anzeigeart und Skalierung pro Bild/Video setzen, getrennt fuer Quer- und Hochformat-Displays (mit Vorschau)
+- Displays erkennen ihre Ausrichtung automatisch; fuer hochkant montierte Bildschirme ohne Systemdrehung: `/display?rotate=90` (oder `180`, `270`)
+- Hintergrund, Rand um Medien, Bilddauer, Uebergaenge und Synchronmodus verwalten
+- Speicherung in `data/uploads` und `data/state` (Listen in `data/state/playlists.json`; beim ersten Start wird die bisherige Playlist automatisch zur Liste „Standard“)
 
 ## Docker
 

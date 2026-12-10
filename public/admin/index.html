@@ -41,7 +41,7 @@
         <header class="hero">
           <div>
             <h1>VideoWall Verwaltung</h1>
-            <p>Uploads, Reihenfolge, Rotation, Hintergründe und Wiedergabe zentral steuern.</p>
+            <p>Listen vorbereiten, umschalten und Medien für Quer- und Hochformat-Displays einstellen.</p>
             <div class="hero-signature">
               <span>&copy; Thorsten Friedewold IT Lösungen</span>
               <span>Tel: 015224306810</span>
@@ -61,7 +61,7 @@
               <input id="filesInput" name="files" type="file" accept="image/*,video/*,.pdf,application/pdf" multiple required>
               <button type="submit">Dateien hochladen</button>
             </form>
-            <p class="hint">Unterstützt Bilder, Videos und PDFs. PDFs werden beim Upload automatisch in einzelne Bildseiten umgewandelt.</p>
+            <p class="hint">Neue Dateien landen in der Liste <strong id="uploadTargetName">–</strong> und in der Mediathek. Unterstützt Bilder, Videos und PDFs. PDFs werden beim Upload automatisch in einzelne Bildseiten umgewandelt.</p>
             <p id="uploadMessage" class="message"></p>
           </article>
 
@@ -92,13 +92,10 @@
               </label>
 
               <label>
-                Video-Anzeige
-                <select id="videoFitInput" name="videoFit">
-                  <option value="contain">Komplett sichtbar</option>
-                  <option value="cover">Bildschirmfüllend</option>
-                </select>
+                Rand um Medien in Pixeln
+                <input id="mediaPaddingInput" name="mediaPadding" type="number" min="0" max="200" required>
               </label>
-              <p class="hint">Diese Video-Anzeige dient als Fallback. Pro Datei kannst du weiter unten eigene Anzeigearten setzen.</p>
+              <p class="hint">0 = echtes Vollbild ohne Rand und Schatten.</p>
 
               <label>
                 Hintergrundtyp
@@ -116,6 +113,11 @@
               <button type="submit">Einstellungen speichern</button>
             </form>
             <p id="settingsMessage" class="message"></p>
+            <p class="hint">
+              Display-Adressen: <code>/display</code> erkennt Hoch- oder Querformat automatisch.
+              Für Bildschirme, die hochkant montiert sind, aber vom Betriebssystem nicht gedreht werden:
+              <code>/display?rotate=90</code> (oder <code>180</code>, <code>270</code>).
+            </p>
           </article>
 
           <article class="card">
@@ -146,20 +148,53 @@
         <section class="card">
           <div class="row-head">
             <div>
-              <h2>Playlist</h2>
-              <p class="hint">Per Drag & Drop sortieren, Sichtbarkeit umschalten, Rotation setzen oder löschen.</p>
+              <h2>Listen</h2>
+              <p class="hint">Mehrere Listen vorbereiten und per Klick auf die Displays schalten. Die markierte Liste „Läuft“ ist gerade auf allen Displays zu sehen.</p>
+            </div>
+            <div class="row-actions">
+              <button id="newPlaylistButton" class="secondary" type="button">+ Neue Liste</button>
+            </div>
+          </div>
+
+          <div id="playlistTabs" class="playlist-tabs" role="tablist" aria-label="Listen"></div>
+
+          <div class="playlist-toolbar">
+            <label class="playlist-name">
+              Name der Liste
+              <input id="playlistNameInput" type="text" maxlength="80">
+            </label>
+            <div class="row-actions">
+              <button id="activatePlaylistButton" type="button">Auf Displays anzeigen</button>
+              <button id="duplicatePlaylistButton" class="secondary" type="button">Duplizieren</button>
+              <button id="deletePlaylistButton" class="danger" type="button">Liste löschen</button>
+            </div>
+          </div>
+          <p class="hint">Ein Display fest an diese Liste binden (unabhängig von der laufenden Liste): <code id="playlistLink"></code></p>
+          <p id="playlistMessage" class="message"></p>
+
+          <ul id="mediaList" class="entry-list"></ul>
+          <p id="emptyState" class="hint hidden">Diese Liste ist leer. Dateien hochladen oder unten aus der Mediathek hinzufügen.</p>
+          <p class="hint sort-hint">Reihenfolge ändern: am Griff ⠿ ziehen, mit ▲ ▼ verschieben oder die Position direkt eingeben.</p>
+        </section>
+
+        <section class="card library-card">
+          <div class="row-head">
+            <div>
+              <h2>Mediathek</h2>
+              <p class="hint">Alle hochgeladenen Dateien. Ein Medium kann in mehreren Listen verwendet werden.</p>
             </div>
             <div class="row-actions">
               <button id="clearAllButton" class="danger" type="button">Alles löschen</button>
               <button id="refreshButton" class="secondary" type="button">Aktualisieren</button>
             </div>
           </div>
-          <ul id="mediaList" class="media-list"></ul>
-          <p id="emptyState" class="hint hidden">Noch keine Medien vorhanden.</p>
+          <ul id="libraryList" class="library-list"></ul>
+          <p id="libraryEmptyState" class="hint hidden">Noch keine Medien vorhanden.</p>
         </section>
       </section>
     </main>
 
+    <script src="/static/shared/layout.js" defer></script>
     <script src="/static/admin/app.js" defer></script>
   </body>
 </html>

@@ -2,13 +2,18 @@ const displayRoot = document.getElementById("displayRoot");
 const emptyState = document.getElementById("emptyState");
 const stage = document.getElementById("stage");
 
+const TRANSITIONS = ["fade", "slide", "zoom", "none"];
+const DISPLAY_ROTATIONS = ["0", "90", "180", "270"];
+
 const state = {
   playlist: [],
   settings: null,
   currentIndex: 0,
   timerIds: [],
   pollId: null,
-  currentRenderedId: null
+  currentRenderedId: null,
+  currentItem: null,
+  appVersion: null
 };
 
 function clearTimers() {
@@ -22,6 +27,12 @@ function clearStage() {
   stage.innerHTML = "";
 }
 
+// Per-display rotation for screens mounted sideways without OS rotation: /display?rotate=90
+function applyDisplayRotation() {
+  const rotate = new URLSearchParams(window.location.search).get("rotate") || "0";
+  displayRoot.dataset.rotate = DISPLAY_ROTATIONS.includes(rotate) ? rotate : "0";
+}
+
 function applyBackground(background) {
   const value = background?.value || "linear-gradient(135deg, #020617 0%, #0f172a 45%, #111827 100%)";
   displayRoot.style.setProperty("--background", value);
@@ -29,7 +40,20 @@ function applyBackground(background) {
 
 function applyTransition(transition) {
   const transitionName = transition || "fade";
-  displayRoot.className = `display-root transition-${transitionName}`;
+  for (const name of TRANSITIONS) {
+    displayRoot.classList.toggle(`transition-${name}`, name === transitionName);
+  }
+}
+
+function getMediaPadding() {
+  const padding = Number(state.settings?.mediaPadding ?? 16);
+  return Number.isFinite(padding) ? Math.max(0, padding) : 16;
+}
+
+function applyMediaPadding() {
+  const padding = getMediaPadding();
+  displayRoot.style.setProperty("--media-padding", `${padding}px`);
+  displayRoot.classList.toggle("framed", padding > 0);
 }
 
 function getDocumentConfig(item) {
@@ -64,83 +88,43 @@ function getDocumentTotalDurationMs(item) {
   return config.durationSeconds * 1000;
 }
 
-function getDisplayConfig(item) {
-  const baseFit = item.displayFit || (item.type === "video" ? (state.settings?.videoFit || "max") : "max");
-  const normalizedFit = baseFit === "contain" ? "max" : baseFit;
-  const rawScalePercent = Math.max(10, Number(item.displayScalePercent || 100));
-  const effectiveScalePercent = normalizedFit === "stretch" ? 100 : rawScalePercent;
-  return {
-    fit: normalizedFit,
-    scalePercent: effectiveScalePercent,
-    position: item.displayPosition || "center"
-  };
+// Positions the current image/video from its natural size, the stage size and the
+// layout configured for this display's orientation. Safe to call repeatedly.
+function updateLayout() {
+  const visual = stage.querySelector(".media-visual");
+  if (!visual || !state.currentItem) return;
+  if (!VideoWallLayout.isMediaReady(visual)) return;
+
+  const padding = getMediaPadding();
+  const stageWidth = stage.clientWidth;
+  const stageHeight = stage.clientHeight;
+  const orientation = VideoWallLayout.getOrientation(stageWidth, stageHeight);
+  const box = VideoWallLayout.computeLayout({
+    areaWidth: Math.max(1, stageWidth - padding * 2),
+    areaHeight: Math.max(1, stageHeight - padding * 2),
+    ...VideoWallLayout.getMediaSize(visual),
+    layout: VideoWallLayout.getLayout(state.currentItem, orientation)
+  });
+  VideoWallLayout.applyLayout(visual, box, padding);
+  visual.classList.add("ready");
 }
 
-function getObjectPosition(position) {
-  switch (position) {
-    case "top":
-      return "center top";
-    case "bottom":
-      return "center bottom";
-    case "left":
-      return "left center";
-    case "right":
-      return "right center";
-    case "top-left":
-      return "left top";
-    case "top-right":
-      return "right top";
-    case "bottom-left":
-      return "left bottom";
-    case "bottom-right":
-      return "right bottom";
-    default:
-      return "center center";
-  }
-}
-
-function getPlaceSelf(position) {
-  switch (position) {
-    case "top":
-      return "start center";
-    case "bottom":
-      return "end center";
-    case "left":
-      return "center start";
-    case "right":
-      return "center end";
-    case "top-left":
-      return "start start";
-    case "top-right":
-      return "start end";
-    case "bottom-left":
-      return "end start";
-    case "bottom-right":
-      return "end end";
-    default:
-      return "center center";
-  }
+function setCurrentItem(item) {
+  state.currentItem = item;
+  updateLayout();
 }
 
 function createMediaNode(item) {
   const shell = document.createElement("div");
   shell.className = "media-shell";
-  const frame = document.createElement("div");
-  frame.className = "media-frame";
-  const rotation = Number(item.rotation || 0);
-  const displayConfig = getDisplayConfig(item);
-  frame.style.setProperty("--media-scale", `${displayConfig.scalePercent / 100}`);
-  frame.style.transform = `rotate(${rotation}deg) scale(var(--media-scale))`;
 
   if (item.type === "image") {
     const image = document.createElement("img");
-    image.className = `media-visual fit-${displayConfig.fit}`;
-    image.style.objectPosition = getObjectPosition(displayConfig.position);
-    image.style.placeSelf = getPlaceSelf(displayConfig.position);
+    image.className = "media-visual";
+    image.addEventListener("load", updateLayout);
     image.src = item.url;
     image.alt = item.originalName || "Bild";
-    frame.appendChild(image);
-    shell.appendChild(frame);
+    shell.appendChild(image);
     return { shell, done: null };
   }
 
@@ -149,22 +133,19 @@ function createMediaNode(item) {
     pdf.src = buildPdfUrl(item, getDocumentConfig(item).startPage);
     pdf.title = item.originalName || "PDF";
     pdf.loading = "eager";
-    frame.appendChild(pdf);
-    shell.appendChild(frame);
+    shell.appendChild(pdf);
     return { shell, done: null };
   }
 
   const video = document.createElement("video");
-  video.className = `media-visual fit-${displayConfig.fit}`;
-  video.style.objectPosition = getObjectPosition(displayConfig.position);
-  video.style.placeSelf = getPlaceSelf(displayConfig.position);
+  video.className = "media-visual";
+  video.addEventListener("loadedmetadata", updateLayout);
   video.src = item.url;
   video.autoplay = true;
   video.muted = true;
   video.playsInline = true;
   video.controls = false;
-  frame.appendChild(video);
-  shell.appendChild(frame);
+  shell.appendChild(video);
 
   const done = new Promise((resolve) => {
     video.addEventListener("ended", resolve, { once: true });
@@ -174,14 +155,19 @@ function createMediaNode(item) {
   return { shell, done };
 }
 
+function mountItem(item) {
+  clearStage();
+  const node = createMediaNode(item);
+  stage.appendChild(node.shell);
+  state.currentRenderedId = item.id;
+  setCurrentItem(item);
+  requestAnimationFrame(() => node.shell.classList.add("active"));
+  return node;
+}
+
 async function showItem(item) {
   clearTimers();
-  clearStage();
-  state.currentRenderedId = item.id;
-
-  const { shell, done } = createMediaNode(item);
-  stage.appendChild(shell);
-  requestAnimationFrame(() => shell.classList.add("active"));
+  const { shell, done } = mountItem(item);
 
   if (item.type === "image") {
     const duration = Math.max(1, Number(state.settings?.imageDuration || 8)) * 1000;
@@ -247,6 +233,7 @@ async function renderSync(snapshot) {
   if (!item) {
     clearStage();
     state.currentRenderedId = null;
+    state.currentItem = null;
     emptyState.classList.remove("hidden");
     return;
   }
@@ -255,11 +242,10 @@ async function renderSync(snapshot) {
   clearTimers();
 
   if (state.currentRenderedId !== item.id || !stage.children.length) {
-    clearStage();
-    const { shell } = createMediaNode(item);
-    stage.appendChild(shell);
-    state.currentRenderedId = item.id;
-    requestAnimationFrame(() => shell.classList.add("active"));
+    mountItem(item);
+  } else {
+    // Same item still on screen: apply changed layout settings in place.
+    setCurrentItem(item);
   }
 
   if (item.type === "video") {
@@ -278,15 +264,6 @@ async function renderSync(snapshot) {
       }
     }
     return;
-  }
-
-  const activeVisual = stage.querySelector("img, iframe");
-  if (!activeVisual || state.currentRenderedId !== item.id) {
-    clearStage();
-    const { shell } = createMediaNode(item);
-    stage.appendChild(shell);
-    state.currentRenderedId = item.id;
-    requestAnimationFrame(() => shell.classList.add("active"));
   }
 
   if (item.type === "document") {
@@ -324,18 +301,28 @@ async function bootstrapIndependent(snapshot) {
 }
 
 async function refresh() {
-  const response = await fetch("/api/playback");
+  // /display?playlist=<id> pins this display to one list instead of the active one.
+  const playlistId = new URLSearchParams(window.location.search).get("playlist");
+  const response = await fetch(playlistId ? `/api/playback?playlist=${encodeURIComponent(playlistId)}` : "/api/playback");
   const snapshot = await response.json();
+  // Pick up new frontend code after a server update without touching the display.
+  if (state.appVersion && snapshot.appVersion && snapshot.appVersion !== state.appVersion) {
+    window.location.reload();
+    return;
+  }
+  state.appVersion = snapshot.appVersion || state.appVersion;
   const previousMode = state.settings?.syncMode;
   state.settings = snapshot.settings;
   applyBackground(snapshot.settings.background);
   applyTransition(snapshot.settings.transition);
+  applyMediaPadding();
 
   if (!snapshot.playlist.length) {
     state.playlist = [];
     clearTimers();
     clearStage();
     state.currentRenderedId = null;
+    state.currentItem = null;
     emptyState.classList.remove("hidden");
     return;
   }
@@ -350,10 +337,18 @@ async function refresh() {
   state.playlist = snapshot.playlist;
   if (playlistChanged || modeChanged || !stage.children.length) {
     await bootstrapIndependent(snapshot);
+    return;
+  }
+
+  const current = state.playlist.find((item) => item.id === state.currentRenderedId);
+  if (current) {
+    setCurrentItem(current);
   }
 }
 
 async function main() {
+  applyDisplayRotation();
+  window.addEventListener("resize", updateLayout);
   await refresh();
   state.pollId = window.setInterval(() => {
     refresh().catch(() => {

@@ -21,6 +21,7 @@ const UPLOAD_DIR = path.join(DATA_DIR, "uploads");
 const MEDIA_FILE = path.join(STATE_DIR, "media.json");
 const SETTINGS_FILE = path.join(STATE_DIR, "settings.json");
 const ADMIN_FILE = path.join(STATE_DIR, "admin.json");
+const PLAYLISTS_FILE = path.join(STATE_DIR, "playlists.json");
 
 const sessions = new Map();
 const IMAGE_TYPES = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg"]);
@@ -29,14 +30,16 @@ const DOCUMENT_TYPES = new Set([".pdf"]);
 const TRANSITIONS = new Set(["fade", "slide", "zoom", "none"]);
 const BACKGROUND_TYPES = new Set(["color", "gradient"]);
 const DOCUMENT_VIEWS = new Set(["fit-width", "fit-page", "actual-size"]);
-const DISPLAY_FITS = new Set(["max", "cover", "stretch", "original", "contain"]);
+const DISPLAY_FITS = new Set(["max", "cover", "stretch", "original"]);
 const DISPLAY_POSITIONS = new Set(["center", "top", "bottom", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right"]);
+const ORIENTATIONS = ["landscape", "portrait"];
+const DEFAULT_LAYOUT = { fit: "max", position: "center", scalePercent: 100, rotation: 0 };
 
 const defaultSettings = {
   imageDuration: 8,
   transition: "fade",
   syncMode: "sync",
-  videoFit: "contain",
+  mediaPadding: 16,
   background: {
     type: "gradient",
     value: "linear-gradient(135deg, #0f172a 0%, #111827 50%, #1f2937 100%)"
@@ -44,6 +47,26 @@ const defaultSettings = {
 };
 
 let adminState = null;
+
+// Fingerprint of the frontend files; displays reload themselves when it changes after an update.
+function computeAppVersion(dir = path.join(__dirname, "public")) {
+  const hash = crypto.createHash("sha1");
+  const walk = (current) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const entryPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(entryPath);
+      } else {
+        hash.update(path.relative(dir, entryPath));
+        hash.update(fs.readFileSync(entryPath));
+      }
+    }
+  };
+  walk(dir);
+  return hash.digest("hex").slice(0, 12);
+}
+
+const APP_VERSION = computeAppVersion();
 
 function ensureDirectories() {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
@@ -243,19 +266,39 @@ function normalizeDocumentConfig(item = {}, input = {}) {
   };
 }
 
-function normalizeDisplayConfig(item = {}, input = {}) {
-  const rawDisplayFit = DISPLAY_FITS.has(input.displayFit) ? input.displayFit : (DISPLAY_FITS.has(item.displayFit) ? item.displayFit : "max");
-  const displayFit = rawDisplayFit === "contain" ? "max" : rawDisplayFit;
-  const displayScalePercent = normalizePositiveInteger(input.displayScalePercent ?? item.displayScalePercent, 100, 400);
-  const displayPosition = DISPLAY_POSITIONS.has(input.displayPosition) ? input.displayPosition : (DISPLAY_POSITIONS.has(item.displayPosition) ? item.displayPosition : "center");
-  const videoShowComplete = typeof input.videoShowComplete === "boolean"
-    ? input.videoShowComplete
-    : Boolean(item.videoShowComplete);
+function normalizeRotation(value, fallback = 0) {
+  const numeric = Number(value);
+  if (value === null || value === undefined || !Number.isFinite(numeric)) return fallback;
+  return (((Math.round(numeric / 90) * 90) % 360) + 360) % 360;
+}
+
+function normalizeLayout(input, fallback = DEFAULT_LAYOUT) {
+  const source = input && typeof input === "object" ? input : {};
+  const fit = source.fit === "contain" ? "max" : source.fit;
   return {
-    displayFit,
-    displayScalePercent,
-    displayPosition,
-    videoShowComplete
+    fit: DISPLAY_FITS.has(fit) ? fit : fallback.fit,
+    position: DISPLAY_POSITIONS.has(source.position) ? source.position : fallback.position,
+    scalePercent: Math.max(10, normalizePositiveInteger(source.scalePercent, fallback.scalePercent, 400)),
+    rotation: normalizeRotation(source.rotation, fallback.rotation)
+  };
+}
+
+function createDefaultLayouts() {
+  return Object.fromEntries(ORIENTATIONS.map((orientation) => [orientation, { ...DEFAULT_LAYOUT }]));
+}
+
+// Converts items from the former single display config (displayFit, displayPosition,
+// displayScalePercent, rotation) to separate layouts per display orientation.
+function withLayouts(item) {
+  if (item.type !== "image" && item.type !== "video") return item;
+  const { displayFit, displayPosition, displayScalePercent, rotation, ...rest } = item;
+  const legacy = normalizeLayout({ fit: displayFit, position: displayPosition, scalePercent: displayScalePercent, rotation });
+  return {
+    ...rest,
+    layouts: Object.fromEntries(ORIENTATIONS.map((orientation) => [
+      orientation,
+      normalizeLayout(item.layouts?.[orientation], legacy)
+    ]))
   };
 }
 
@@ -278,9 +321,24 @@ function getItemDurationSeconds(item, settings) {
   return Math.max(1, Number(settings.imageDuration || 8));
 }
 
+// Serializes all read-modify-write cycles on the JSON state files.
+let stateLock = Promise.resolve();
+function withStateLock(task) {
+  const run = stateLock.then(task, task);
+  stateLock = run.catch(() => {});
+  return run;
+}
+
+// Express 4 does not catch rejected promises; forward them to the error handler.
+function asyncRoute(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
 async function getMedia() {
   const media = await readJson(MEDIA_FILE, []);
-  return media.sort((a, b) => a.order - b.order);
+  return media
+    .map(({ enabled, ...item }) => withLayouts(item))
+    .sort((a, b) => a.order - b.order);
 }
 
 async function saveMedia(media) {
@@ -314,8 +372,8 @@ async function saveSettings(input) {
   if (typeof input.syncMode === "string" && ["sync", "independent"].includes(input.syncMode)) {
     nextSettings.syncMode = input.syncMode;
   }
-  if (typeof input.videoFit === "string" && ["contain", "cover"].includes(input.videoFit)) {
-    nextSettings.videoFit = input.videoFit;
+  if (typeof input.mediaPadding === "number" && Number.isFinite(input.mediaPadding)) {
+    nextSettings.mediaPadding = Math.max(0, Math.min(200, Math.round(input.mediaPadding)));
   }
   if (input.background && typeof input.background === "object") {
     const type = typeof input.background.type === "string" ? input.background.type : nextSettings.background.type;
@@ -328,14 +386,81 @@ async function saveSettings(input) {
   return nextSettings;
 }
 
-async function getPlaylist() {
-  const media = await getMedia();
-  return media.filter((item) => item.enabled);
+function normalizePlaylistName(value, fallback) {
+  const name = typeof value === "string" ? value.trim().slice(0, 80) : "";
+  return name || fallback;
 }
 
-async function buildPlaybackSnapshot() {
+function normalizePlaylistItems(items, mediaIds) {
+  const seen = new Set();
+  const normalized = [];
+  for (const entry of Array.isArray(items) ? items : []) {
+    const mediaId = entry?.mediaId;
+    if (!mediaIds.has(mediaId) || seen.has(mediaId)) continue;
+    seen.add(mediaId);
+    normalized.push({ mediaId, enabled: entry.enabled !== false });
+  }
+  return normalized;
+}
+
+function createPlaylist(name, items = []) {
+  return {
+    id: crypto.randomUUID(),
+    name,
+    items,
+    createdAt: new Date().toISOString()
+  };
+}
+
+// The first start after the update turns the former single playlist into a list named "Standard".
+async function migrateLegacyPlaylist() {
+  const legacyMedia = (await readJson(MEDIA_FILE, [])).sort((a, b) => a.order - b.order);
+  const playlist = createPlaylist("Standard", legacyMedia.map((item) => ({
+    mediaId: item.id,
+    enabled: item.enabled !== false
+  })));
+  return { activePlaylistId: playlist.id, playlists: [playlist] };
+}
+
+async function getPlaylistState() {
+  const media = await getMedia();
+  const mediaIds = new Set(media.map((item) => item.id));
+  const stored = await readJson(PLAYLISTS_FILE, null) || await migrateLegacyPlaylist();
+  const playlists = (Array.isArray(stored.playlists) ? stored.playlists : [])
+    .filter((playlist) => playlist && typeof playlist.id === "string")
+    .map((playlist, index) => ({
+      ...playlist,
+      name: normalizePlaylistName(playlist.name, `Liste ${index + 1}`),
+      items: normalizePlaylistItems(playlist.items, mediaIds)
+    }));
+  if (!playlists.length) {
+    playlists.push(createPlaylist("Standard"));
+  }
+  const activePlaylistId = playlists.some((playlist) => playlist.id === stored.activePlaylistId)
+    ? stored.activePlaylistId
+    : playlists[0].id;
+  return { activePlaylistId, playlists };
+}
+
+async function savePlaylistState(playlistState) {
+  await writeJson(PLAYLISTS_FILE, playlistState);
+  return playlistState;
+}
+
+async function getPlaylist(playlistId) {
+  const [media, playlistState] = await Promise.all([getMedia(), getPlaylistState()]);
+  const playlist = playlistState.playlists.find((entry) => entry.id === playlistId)
+    || playlistState.playlists.find((entry) => entry.id === playlistState.activePlaylistId);
+  const mediaById = new Map(media.map((item) => [item.id, item]));
+  return playlist.items
+    .filter((entry) => entry.enabled)
+    .map((entry) => mediaById.get(entry.mediaId))
+    .filter(Boolean);
+}
+
+async function buildPlaybackSnapshot(playlistId) {
   const settings = await getSettings();
-  const playlist = await getPlaylist();
+  const playlist = await getPlaylist(playlistId);
   const now = Date.now();
   if (playlist.length === 0) {
     return {
@@ -395,6 +520,8 @@ const upload = multer({
     files: 100
   },
   fileFilter: (_req, file, cb) => {
+    // busboy delivers multipart filenames as latin1; browsers send UTF-8 (umlauts).
+    file.originalname = Buffer.from(file.originalname, "latin1").toString("utf8");
     const type = inferMediaType(file.originalname);
     if (!type) {
       cb(new Error("Unsupported file type"));
@@ -482,43 +609,49 @@ app.post("/api/settings", requireAuth, async (req, res) => {
   res.json(settings);
 });
 
-app.get("/api/media", async (_req, res) => {
-  const media = await getMedia();
-  res.json(media.map((item) => ({ ...item, url: mediaPublicUrl(item.filename) })));
-});
+function withUrl(item) {
+  return { ...item, url: mediaPublicUrl(item.filename) };
+}
 
-app.post("/api/media", requireAuth, upload.array("files", 100), async (req, res) => {
-  const files = req.files || [];
+app.get("/api/media", asyncRoute(async (_req, res) => {
   const media = await getMedia();
+  res.json(media.map(withUrl));
+}));
+
+app.post("/api/media", requireAuth, upload.array("files", 100), asyncRoute(async (req, res) => {
+  const files = req.files || [];
   let metadata = {};
   try {
     metadata = req.body?.metadata ? JSON.parse(req.body.metadata) : {};
   } catch {
     metadata = {};
   }
-  let order = media.length;
 
+  const newItems = [];
+  const failed = [];
   for (const file of files) {
     const type = inferMediaType(file.originalname || file.filename);
     if (!type) continue;
     const perFileMetadata = metadata[file.originalname] || {};
 
     if (type === "document") {
-      const generatedFiles = await convertPdfToImages(file);
+      let generatedFiles;
+      try {
+        generatedFiles = await convertPdfToImages(file);
+      } catch (error) {
+        console.error(`PDF conversion failed for ${file.originalname}:`, error.message);
+        failed.push(file.originalname);
+        continue;
+      }
       const baseName = path.basename(file.originalname, path.extname(file.originalname));
 
       for (let pageIndex = 0; pageIndex < generatedFiles.length; pageIndex += 1) {
-        media.push({
+        newItems.push({
           id: crypto.randomUUID(),
           type: "image",
           filename: generatedFiles[pageIndex],
           originalName: `${baseName} - Seite ${pageIndex + 1}`,
-          order,
-          enabled: true,
-          rotation: 0,
-          displayFit: "max",
-          displayScalePercent: 100,
-          displayPosition: "center",
+          layouts: createDefaultLayouts(),
           videoShowComplete: false,
           durationSeconds: null,
           videoActualDurationSeconds: null,
@@ -528,133 +661,208 @@ app.post("/api/media", requireAuth, upload.array("files", 100), async (req, res)
           documentPageAdvanceSeconds: null,
           createdAt: new Date().toISOString()
         });
-        order += 1;
       }
       continue;
     }
 
-    media.push({
+    newItems.push({
       id: crypto.randomUUID(),
       type,
       filename: file.filename,
       originalName: file.originalname,
-      order,
-      enabled: true,
-      rotation: 0,
-      displayFit: type === "image" || type === "video" ? "max" : null,
-      displayScalePercent: type === "image" || type === "video" ? 100 : null,
-      displayPosition: type === "image" || type === "video" ? "center" : null,
+      layouts: createDefaultLayouts(),
       videoShowComplete: type === "video" ? false : null,
-      durationSeconds: type === "video" ? Math.max(1, Number(perFileMetadata.durationSeconds || 15)) : (type === "document" ? 8 : null),
+      durationSeconds: type === "video" ? Math.max(1, Number(perFileMetadata.durationSeconds || 15)) : null,
       videoActualDurationSeconds: type === "video" ? Math.max(1, Number(perFileMetadata.durationSeconds || 15)) : null,
-      documentView: type === "document" ? "fit-width" : null,
-      documentStartPage: type === "document" ? 1 : null,
-      documentEndPage: type === "document" ? 1 : null,
-      documentPageAdvanceSeconds: type === "document" ? 0 : null,
+      documentView: null,
+      documentStartPage: null,
+      documentEndPage: null,
+      documentPageAdvanceSeconds: null,
       createdAt: new Date().toISOString()
     });
-    order += 1;
   }
 
-  const saved = await saveMedia(media);
-  res.status(201).json(saved.map((item) => ({ ...item, url: mediaPublicUrl(item.filename) })));
-});
-
-app.patch("/api/media/:id", requireAuth, async (req, res) => {
-  const { id } = req.params;
-  const media = await getMedia();
-  const item = media.find((entry) => entry.id === id);
-  if (!item) {
-    res.status(404).json({ error: "Media item not found" });
-    return;
-  }
-
-  const { enabled, rotation, order } = req.body || {};
-  if (typeof enabled === "boolean") {
-    item.enabled = enabled;
-  }
-  if (typeof rotation === "number" && Number.isFinite(rotation)) {
-    const normalized = ((Math.round(rotation) % 360) + 360) % 360;
-    item.rotation = normalized;
-  }
-  if (item.type === "image" || item.type === "video") {
-    Object.assign(item, normalizeDisplayConfig(item, req.body || {}));
-  }
-  if (item.type === "video" && typeof req.body?.durationSeconds === "number" && Number.isFinite(req.body.durationSeconds)) {
-    item.durationSeconds = Math.max(1, req.body.durationSeconds);
-  }
-  if (item.type === "document") {
-    Object.assign(item, normalizeDocumentConfig(item, req.body || {}));
-  }
-  if (typeof order === "number" && Number.isFinite(order)) {
-    const target = Math.max(0, Math.min(media.length - 1, Math.round(order)));
-    const currentIndex = media.findIndex((entry) => entry.id === id);
-    const [moved] = media.splice(currentIndex, 1);
-    media.splice(target, 0, moved);
-  }
-
-  const saved = await saveMedia(media);
-  const updated = saved.find((entry) => entry.id === id);
-  res.json({ ...updated, url: mediaPublicUrl(updated.filename) });
-});
-
-app.post("/api/media/reorder", requireAuth, async (req, res) => {
-  const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
-  const media = await getMedia();
-  if (ids.length !== media.length) {
-    res.status(400).json({ error: "Reorder payload must include all media ids" });
-    return;
-  }
-
-  const byId = new Map(media.map((item) => [item.id, item]));
-  const reordered = [];
-  for (const id of ids) {
-    const item = byId.get(id);
-    if (!item) {
-      res.status(400).json({ error: `Unknown media id: ${id}` });
-      return;
+  const result = await withStateLock(async () => {
+    const media = await getMedia();
+    const playlistState = await getPlaylistState();
+    let order = media.length;
+    for (const item of newItems) {
+      media.push({ ...item, order });
+      order += 1;
     }
-    reordered.push(item);
-  }
+    const saved = await saveMedia(media);
 
-  const saved = await saveMedia(reordered);
-  res.json(saved.map((item) => ({ ...item, url: mediaPublicUrl(item.filename) })));
-});
+    // New uploads are appended to the list that is open in the admin (fallback: active list).
+    const playlist = playlistState.playlists.find((entry) => entry.id === req.body?.playlistId)
+      || playlistState.playlists.find((entry) => entry.id === playlistState.activePlaylistId);
+    playlist.items.push(...newItems.map((item) => ({ mediaId: item.id, enabled: true })));
+    await savePlaylistState(playlistState);
+    return { media: saved.map(withUrl), playlistState };
+  });
 
-app.delete("/api/media/:id", requireAuth, async (req, res) => {
-  const { id } = req.params;
-  const media = await getMedia();
-  const index = media.findIndex((entry) => entry.id === id);
-  if (index === -1) {
-    res.status(404).json({ error: "Media item not found" });
+  res.status(201).json({ ...result, failed });
+}));
+
+app.patch("/api/media/:id", requireAuth, asyncRoute(async (req, res) => {
+  const updated = await withStateLock(async () => {
+    const media = await getMedia();
+    const item = media.find((entry) => entry.id === req.params.id);
+    if (!item) return null;
+
+    const { rotation, layouts, videoShowComplete } = req.body || {};
+    if (item.type === "document" && typeof rotation === "number" && Number.isFinite(rotation)) {
+      item.rotation = ((Math.round(rotation) % 360) + 360) % 360;
+    }
+    if ((item.type === "image" || item.type === "video") && layouts && typeof layouts === "object") {
+      for (const orientation of ORIENTATIONS) {
+        if (layouts[orientation]) {
+          item.layouts[orientation] = normalizeLayout(layouts[orientation], item.layouts[orientation]);
+        }
+      }
+    }
+    if (item.type === "video" && typeof videoShowComplete === "boolean") {
+      item.videoShowComplete = videoShowComplete;
+    }
+    if (item.type === "video" && typeof req.body?.durationSeconds === "number" && Number.isFinite(req.body.durationSeconds)) {
+      item.durationSeconds = Math.max(1, req.body.durationSeconds);
+    }
+    if (item.type === "document") {
+      Object.assign(item, normalizeDocumentConfig(item, req.body || {}));
+    }
+
+    const saved = await saveMedia(media);
+    return saved.find((entry) => entry.id === req.params.id);
+  });
+
+  if (!updated) {
+    res.status(404).json({ error: "Medium nicht gefunden." });
     return;
   }
+  res.json(withUrl(updated));
+}));
 
-  const [removed] = media.splice(index, 1);
-  await saveMedia(media);
+app.delete("/api/media/:id", requireAuth, asyncRoute(async (req, res) => {
+  const removed = await withStateLock(async () => {
+    const media = await getMedia();
+    const index = media.findIndex((entry) => entry.id === req.params.id);
+    if (index === -1) return null;
+    const [item] = media.splice(index, 1);
+    await saveMedia(media);
+    // getPlaylistState drops entries whose media no longer exists.
+    await savePlaylistState(await getPlaylistState());
+    return item;
+  });
+
+  if (!removed) {
+    res.status(404).json({ error: "Medium nicht gefunden." });
+    return;
+  }
   await fsp.rm(path.join(UPLOAD_DIR, removed.filename), { force: true });
   res.json({ ok: true });
-});
+}));
 
-app.delete("/api/media", requireAuth, async (_req, res) => {
-  const media = await getMedia();
-  await saveMedia([]);
+app.delete("/api/media", requireAuth, asyncRoute(async (_req, res) => {
+  const media = await withStateLock(async () => {
+    const current = await getMedia();
+    await saveMedia([]);
+    await savePlaylistState(await getPlaylistState());
+    return current;
+  });
 
   await Promise.all(
     media.map((item) => fsp.rm(path.join(UPLOAD_DIR, item.filename), { force: true }))
   );
 
   res.json({ ok: true, deleted: media.length });
-});
+}));
 
-app.get("/api/playback", async (_req, res) => {
-  const snapshot = await buildPlaybackSnapshot();
+app.get("/api/playlists", requireAuth, asyncRoute(async (_req, res) => {
+  res.json(await getPlaylistState());
+}));
+
+app.post("/api/playlists", requireAuth, asyncRoute(async (req, res) => {
+  const result = await withStateLock(async () => {
+    const playlistState = await getPlaylistState();
+    const source = playlistState.playlists.find((entry) => entry.id === req.body?.copyFromId);
+    const fallbackName = source ? `${source.name} (Kopie)` : `Liste ${playlistState.playlists.length + 1}`;
+    const playlist = createPlaylist(
+      normalizePlaylistName(req.body?.name, fallbackName),
+      source ? source.items.map((entry) => ({ ...entry })) : []
+    );
+    playlistState.playlists.push(playlist);
+    await savePlaylistState(playlistState);
+    return { playlist, playlistState };
+  });
+  res.status(201).json(result);
+}));
+
+app.patch("/api/playlists/:id", requireAuth, asyncRoute(async (req, res) => {
+  const playlistState = await withStateLock(async () => {
+    const current = await getPlaylistState();
+    const playlist = current.playlists.find((entry) => entry.id === req.params.id);
+    if (!playlist) return null;
+    if (req.body?.name !== undefined) {
+      playlist.name = normalizePlaylistName(req.body.name, playlist.name);
+    }
+    if (Array.isArray(req.body?.items)) {
+      const media = await getMedia();
+      playlist.items = normalizePlaylistItems(req.body.items, new Set(media.map((item) => item.id)));
+    }
+    return savePlaylistState(current);
+  });
+
+  if (!playlistState) {
+    res.status(404).json({ error: "Liste nicht gefunden." });
+    return;
+  }
+  res.json(playlistState);
+}));
+
+app.post("/api/playlists/:id/activate", requireAuth, asyncRoute(async (req, res) => {
+  const playlistState = await withStateLock(async () => {
+    const current = await getPlaylistState();
+    if (!current.playlists.some((entry) => entry.id === req.params.id)) return null;
+    current.activePlaylistId = req.params.id;
+    return savePlaylistState(current);
+  });
+
+  if (!playlistState) {
+    res.status(404).json({ error: "Liste nicht gefunden." });
+    return;
+  }
+  res.json(playlistState);
+}));
+
+app.delete("/api/playlists/:id", requireAuth, asyncRoute(async (req, res) => {
+  const result = await withStateLock(async () => {
+    const current = await getPlaylistState();
+    const index = current.playlists.findIndex((entry) => entry.id === req.params.id);
+    if (index === -1) return { status: 404, error: "Liste nicht gefunden." };
+    if (current.playlists.length === 1) return { status: 400, error: "Die letzte Liste kann nicht gelöscht werden." };
+    current.playlists.splice(index, 1);
+    if (current.activePlaylistId === req.params.id) {
+      current.activePlaylistId = current.playlists[0].id;
+    }
+    return { playlistState: await savePlaylistState(current) };
+  });
+
+  if (result.error) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+  res.json(result.playlistState);
+}));
+
+// Displays show the active list; /display?playlist=<id> pins a display to a specific list.
+app.get("/api/playback", asyncRoute(async (req, res) => {
+  const snapshot = await buildPlaybackSnapshot(req.query.playlist);
   res.json({
     ...snapshot,
-    playlist: snapshot.playlist.map((item) => ({ ...item, url: mediaPublicUrl(item.filename) })),
-    currentItem: snapshot.currentItem ? { ...snapshot.currentItem, url: mediaPublicUrl(snapshot.currentItem.filename) } : null
+    appVersion: APP_VERSION,
+    playlist: snapshot.playlist.map(withUrl),
+    currentItem: snapshot.currentItem ? withUrl(snapshot.currentItem) : null
   });
-});
+}));
 
 app.use((err, _req, res, _next) => {
   if (err instanceof multer.MulterError) {
@@ -670,6 +878,7 @@ app.use((err, _req, res, _next) => {
     return;
   }
   if (err) {
+    console.error(err);
     res.status(400).json({ error: err.message || "Request failed" });
     return;
   }
@@ -680,6 +889,7 @@ async function start() {
   ensureDirectories();
   await ensureStateFiles();
   await ensureAdminState();
+  await savePlaylistState(await getPlaylistState());
   app.listen(PORT, HOST, () => {
     console.log(`VideoWall server listening on http://${HOST}:${PORT}`);
   });
