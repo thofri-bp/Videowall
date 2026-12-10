@@ -1,16 +1,11 @@
-FROM node:20-bullseye-slim AS build
+FROM node:22-bookworm-slim AS build
 
 WORKDIR /app
-
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends \
-    poppler-utils \
-  && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
-FROM node:20-bullseye-slim
+FROM node:22-bookworm-slim
 
 WORKDIR /app
 
